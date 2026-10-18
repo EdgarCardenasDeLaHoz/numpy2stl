@@ -13,6 +13,13 @@ a non-uniform grid.
 * :func:`underside_marks` + :func:`engrave_underside` - piece id and north arrow
   engraved into each piece's bottom.
 * :func:`plate_layout` - pieces spread over one or more print beds.
+* :func:`fit_test_pieces` - a small print with one jigsaw joint per clearance,
+  to find the clearance a printer needs before printing a whole puzzle.
+
+Printability: ``corner_radius`` rounds every convex piece corner (a printed
+groove's inside corners come out rounded by about the nozzle radius, so a sharp
+tongue corner jams in them), and ``chamfer`` bevels each piece's bottom edge
+inward 45 degrees to cancel the first layers' squash ("elephant's foot").
 """
 
 import logging
@@ -21,7 +28,7 @@ import math
 import numpy as np
 import shapely
 from shapely import affinity
-from shapely.geometry import Point, Polygon, box
+from shapely.geometry import LinearRing, Point, Polygon, box
 from shapely.geometry.polygon import orient
 from shapely.ops import polylabel
 
@@ -36,13 +43,14 @@ def _tongue(shape, k2, d):
     """Tongue outline in the edge frame: u in [0, d] away from the edge, v across.
 
     ``k2`` is half the widest part. ``classic`` is the rounded jigsaw knob (a
-    neck half as wide as the oval head), ``dovetail`` widens from 0.6x at the
-    edge to the full width at the tip, ``rectangular`` is a plain tab.
+    neck half as wide as the oval head), ``dovetail`` widens from 0.75x at the
+    edge to the full width at the tip (a neck wide enough to print sturdy, still
+    undercut enough to lock), ``rectangular`` is a plain tab.
     """
     if shape == "rectangular":
         return box(0.0, -k2, d, k2)
     if shape == "dovetail":
-        return Polygon([(0.0, -0.6 * k2), (d, -k2), (d, k2), (0.0, 0.6 * k2)])
+        return Polygon([(0.0, -0.75 * k2), (d, -k2), (d, k2), (0.0, 0.75 * k2)])
     if shape == "classic":
         head = affinity.scale(Point(0.0, 0.0).buffer(1.0, quad_segs=8), 0.45 * d, k2,
                               origin=(0, 0))
@@ -97,6 +105,9 @@ def make_jigsaw_cutters(
     knob_shape="rectangular",
     col_edges=None,
     row_edges=None,
+    corner_radius=0.0,
+    chamfer=0.0,
+    floor=None,
 ):
     """Prism cutters that tile a ``width_x`` x ``width_y`` rectangle as a jigsaw.
 
@@ -121,6 +132,12 @@ def make_jigsaw_cutters(
     col_edges, row_edges : sequence of float, optional
         Explicit cut positions ``[0, ..., width]`` (``cols + 1`` / ``rows + 1``
         values) for a non-uniform grid; default: equal pieces.
+    corner_radius : float
+        Rounds the outlines' convex corners (see :func:`jigsaw_outlines`).
+    chamfer, floor : float
+        Bevel the cut pieces' bottom edge ``chamfer`` inward at 45 degrees, from
+        the model's bottom ``floor`` (default ``z0``) up: below ``floor + chamfer``
+        each cutter is narrower (:func:`chamfered_prism`).
 
     Returns
     -------
@@ -130,13 +147,14 @@ def make_jigsaw_cutters(
     outlines = jigsaw_outlines(
         width_x, width_y, cols, rows, knob_width, knob_depth, clearance, border,
         knob_shape=knob_shape, col_edges=col_edges, row_edges=row_edges,
+        corner_radius=corner_radius,
     )
-    return {key: _extrude(poly, z0, z1) for key, poly in outlines.items()}
+    return {key: _extrude(poly, z0, z1, chamfer, floor) for key, poly in outlines.items()}
 
 
 def jigsaw_outlines(
     width_x, width_y, cols, rows, knob_width, knob_depth, clearance=0.3, border=1.0,
-    knob_shape="rectangular", col_edges=None, row_edges=None,
+    knob_shape="rectangular", col_edges=None, row_edges=None, corner_radius=0.0,
 ):
     """Piece outlines (shapely Polygons, CCW) of the jigsaw grid, keyed ``r{row}c{col}``.
 
@@ -145,6 +163,11 @@ def jigsaw_outlines(
     -y in odd columns. The groove is the tongue grown by ``clearance`` (mitred
     for the straight-sided shapes, rounded for ``classic``) plus a ``clearance``
     strip along the whole shared edge, both taken from the groove piece.
+
+    ``corner_radius`` > 0 rounds every convex corner of every piece (a
+    morphological opening): tongue tips and groove mouths then clear the
+    rounded inside corners a printer leaves. Inside corners stay sharp, so the
+    gap only grows.
     """
     cols, rows = int(cols), int(rows)
     if cols < 1 or rows < 1:
@@ -215,14 +238,91 @@ def jigsaw_outlines(
 
     out = {}
     for (r, q), poly in pieces.items():
+        if corner_radius > 0:
+            poly = poly.buffer(-corner_radius, quad_segs=4).buffer(corner_radius, quad_segs=4)
         if poly.geom_type != "Polygon":
             raise ValueError(f"piece r{r}c{q} is not a single polygon ({poly.geom_type})")
         out[f"r{r}c{q}"] = orient(poly.simplify(0), 1.0)
     return out
 
 
-def _extrude(poly, z0, z1):
+def _extrude(poly, z0, z1, chamfer=0.0, floor=None):
+    if chamfer > 0:
+        solid = chamfered_prism(poly, z0, z1, chamfer, floor)
+        if solid is not None:
+            return solid
+        logger.warning("puzzle: no %.2f mm chamfer on a piece too thin for it", chamfer)
     return prism(poly, z0, z1)
+
+
+def _inset_ring(xy, e, max_mitre=4.0):
+    """Ring ``xy`` (open, either orientation) with every edge moved ``e`` inward.
+
+    Each vertex moves along its corner's bisector by the mitre length, capped at
+    ``max_mitre * e`` for very sharp corners, so the vertex count and order stay
+    the same (the bevel between the two rings is one quad per edge). Returns
+    None when the result is not a simple ring inside the original: the piece
+    has a feature thinner than ``2 * e``.
+    """
+    xy = np.asarray(xy, dtype=np.float64)
+    x, y = xy[:, 0], xy[:, 1]
+    area2 = float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    d = np.roll(xy, -1, axis=0) - xy
+    length = np.linalg.norm(d, axis=1, keepdims=True)
+    if area2 == 0 or (length <= 0).any():
+        return None
+    d /= length
+    inward = np.column_stack([-d[:, 1], d[:, 0]]) * np.sign(area2)   # of edge i -> i+1
+    prev = np.roll(inward, 1, axis=0)
+    k = 1.0 + np.einsum("ij,ij->i", prev, inward)          # mitre length = e * sqrt(2 / k)
+    out = xy + e * (prev + inward) / np.maximum(k, 2.0 / max_mitre**2)[:, None]
+    ring = LinearRing(out)
+    if not ring.is_simple or not Polygon(xy).contains(Polygon(out)):
+        return None
+    return out
+
+
+def _cap(ring):
+    """Triangles (indices into ``ring``, counter-clockwise) filling a simple ring."""
+    tri = shapely.get_coordinates(
+        shapely.constrained_delaunay_triangles(Polygon(ring))).reshape(-1, 4, 2)[:, :3]
+    uniq, inv = np.unique(np.concatenate([ring, tri.reshape(-1, 2)]), axis=0,
+                          return_inverse=True)
+    inv = inv.ravel()
+    if len(uniq) != len(ring):
+        raise ValueError("cap triangulation added vertices")
+    to_ring = np.empty(len(uniq), dtype=np.int64)
+    to_ring[inv[: len(ring)]] = np.arange(len(ring))
+    return orient_ccw(ring, to_ring[inv[len(ring):].reshape(-1, 3)])
+
+
+def chamfered_prism(poly, z0, z1, chamfer, floor=None):
+    """Prism over a hole-free polygon whose bottom edge is bevelled inward 45 degrees.
+
+    The outline runs at full size from ``z1`` down to ``floor + chamfer``, then
+    narrows by ``chamfer`` to ``floor`` (default ``z0``) and keeps that inset
+    size below it, down to ``z0``. Watertight and outward-facing like
+    :func:`~numpy2stl.core.extrude.prism`. Returns None when the polygon is too
+    thin to inset (see :func:`_inset_ring`) or ``z1`` is not above the bevel.
+    """
+    floor = float(z0 if floor is None else floor)
+    if poly.interiors or z1 <= floor + chamfer:
+        return None
+    full = np.asarray(orient(poly, 1.0).exterior.coords)[:-1]
+    inset = _inset_ring(full, chamfer)
+    if inset is None:
+        return None
+    zs = [z1, floor + chamfer, floor] + ([z0] if z0 < floor - 1e-9 else [])
+    rings = [full, full, inset, inset][: len(zs)]
+    n = len(full)
+    v = np.vstack([np.column_stack([r, np.full(n, z)]) for r, z in zip(rings, zs, strict=True)])
+    i = np.arange(n)
+    j = np.roll(i, -1)
+    faces = [_cap(full), _cap(inset)[:, ::-1] + (len(zs) - 1) * n]
+    for level in range(len(zs) - 1):
+        a, b = level * n, (level + 1) * n
+        faces += [np.column_stack([i + a, j + b, j + a]), np.column_stack([i + a, i + b, j + b])]
+    return v, np.vstack(faces)
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +338,7 @@ def _sample(z, x, y, s):
 
 
 def heightfield_pieces(z, outlines, max_error, mm_per_px=1.0, floor=0.0, seed_step=8,
-                       max_loss=0.01):
+                       max_loss=0.01, chamfer=0.0):
     """Jigsaw pieces meshed directly from a heightfield, one closed solid per outline.
 
     The fast path for a terrain-only puzzle: no boolean engine. The adaptive
@@ -262,6 +362,9 @@ def heightfield_pieces(z, outlines, max_error, mm_per_px=1.0, floor=0.0, seed_st
     max_loss : float or None
         As in ``cut_jigsaw``: the pieces must add up to the model's volume minus
         the clearance gaps to within this fraction; ``None`` skips the check.
+    chamfer : float
+        Bevel each piece's bottom edge this far inward at 45 degrees (skipped,
+        with a warning, for a piece too thin for it or lower than the bevel).
 
     Returns
     -------
@@ -312,18 +415,28 @@ def heightfield_pieces(z, outlines, max_error, mm_per_px=1.0, floor=0.0, seed_st
         top[on_px, 2] = zf[np.rint(ci[on_px]).astype(np.int64) * w
                            + np.rint(cj[on_px]).astype(np.int64)]
         f = orient_ccw(top, f)
-        pieces[key] = _close_flat(top, f, seg, float(floor))
+        pieces[key] = _close_flat(top, f, seg, float(floor), float(chamfer))
 
     if max_loss is not None:
         _check_heightfield_volume(z, idx, tris, s, floor, clipped, rect, pieces, max_loss)
     return pieces
 
 
-def _close_flat(top, faces, seg, floor):
+def _close_flat(top, faces, seg, floor, chamfer=0.0):
     """Solid from an upward (CCW) top surface whose boundary is the segment loop
-    ``seg``: walls down to ``floor`` and a bottom triangulated from the loop."""
+    ``seg``: walls down to ``floor`` and a bottom triangulated from the loop.
+
+    With ``chamfer`` the walls stop at ``floor + chamfer`` and a 45-degree bevel
+    runs in to a bottom inset by ``chamfer`` (:func:`_inset_ring`).
+    """
     import triangle
 
+    if chamfer > 0:
+        loop = seg[:, 0]                       # the outline's vertices in ring order
+        inset = _inset_ring(top[loop, :2], chamfer)
+        if inset is not None and top[loop, 2].min() > floor + chamfer:
+            return _close_chamfered(top, faces, loop, inset, floor, chamfer)
+        logger.warning("puzzle: no %.2f mm chamfer on a piece too thin or low for it", chamfer)
     ring = np.unique(seg)
     local = np.searchsorted(ring, seg)
     out = triangle.triangulate({"vertices": top[ring, :2], "segments": local.astype(np.int32)}, "pQ")
@@ -342,6 +455,28 @@ def _close_flat(top, faces, seg, floor):
     a, b = border[:, 0], border[:, 1]
     walls = np.vstack([np.column_stack([a, below[b], b]), np.column_stack([a, below[a], below[b]])])
     return np.vstack([top, bottom]), np.vstack([f, bf, walls])
+
+
+def _close_chamfered(top, faces, loop, inset, floor, chamfer):
+    """:func:`_close_flat` with a bevel: walls from the top's boundary down to
+    ``floor + chamfer``, a bevel in to ``inset`` at ``floor``, and a bottom cap."""
+    n, m = len(top), len(loop)
+    mid = np.column_stack([top[loop, :2], np.full(m, floor + chamfer)])
+    bottom = np.column_stack([inset, np.full(m, floor)])
+    pos = np.full(n, -1)
+    pos[loop] = np.arange(m)
+    f = np.asarray(faces)
+    edges = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    _, inv, counts = np.unique(np.sort(edges, axis=1), axis=0,
+                               return_inverse=True, return_counts=True)
+    border = edges[counts[inv.ravel()] == 1]          # directed as in the CCW top faces
+    a, b = border[:, 0], border[:, 1]
+    ma, mb = n + pos[a], n + pos[b]                   # the ring at floor + chamfer
+    ba, bb = ma + m, mb + m                           # the inset ring at floor
+    walls = np.vstack([np.column_stack([a, mb, b]), np.column_stack([a, ma, mb]),
+                       np.column_stack([ma, bb, mb]), np.column_stack([ma, ba, bb])])
+    bf = _cap(inset)[:, ::-1] + n + m                 # facing down
+    return np.vstack([top, mid, bottom]), np.vstack([f, bf, walls])
 
 
 def _check_heightfield_volume(z, idx, tris, s, floor, clipped, rect, pieces, max_loss):
@@ -469,6 +604,39 @@ def engrave_underside(vertices, faces, marks, depth=0.6, floor=None):
     if cut is None:
         return v, np.asarray(faces)
     return from_manifold(to_manifold(v, faces, "piece") - cut)
+
+
+# ---------------------------------------------------------------------------
+# Fit test
+# ---------------------------------------------------------------------------
+def fit_test_pieces(clearances, knob_width, knob_depth, knob_shape="rectangular", piece=30.0,
+                    height=4.0, corner_radius=0.0, chamfer=0.0, gap=6.0, engrave=True):
+    """One two-piece jigsaw joint per clearance, laid out flat to print together.
+
+    Each joint is :func:`jigsaw_outlines` of a 2 x 1 grid of ``piece`` mm squares,
+    cut with the same knob, corner radius and chamfer as the real puzzle, so the
+    joint that slides together without sanding gives the clearance to export
+    with. Joint ``i`` sits at y = ``i * (piece + gap)``; its groove piece sits
+    ``gap`` to the right of the tongue piece. With ``engrave`` each piece
+    carries its clearance (e.g. ``0.45``) on the underside.
+
+    Returns ``{"0.45-tongue": (vertices, faces), "0.45-groove": ..., ...}``.
+    """
+    out = {}
+    for i, c in enumerate(clearances):
+        outlines = jigsaw_outlines(2 * piece, piece, 2, 1, knob_width, knob_depth, float(c),
+                                   border=0.0, knob_shape=knob_shape, corner_radius=corner_radius)
+        label = f"{float(c):.2f}"
+        for key, name, dx in (("r0c0", "tongue", 0.0), ("r0c1", "groove", gap)):
+            poly = affinity.translate(outlines[key], dx, i * (piece + gap))
+            v, f = _extrude(poly, 0.0, float(height), chamfer)
+            if engrave:
+                marks = underside_marks(label, poly, text_height=min(5.0, 0.2 * piece))
+                if marks is not None:
+                    v, f = engrave_underside(v, f, marks, depth=min(0.6, 0.3 * height),
+                                             floor=0.0)
+            out[f"{label}-{name}"] = (v, f)
+    return out
 
 
 # ---------------------------------------------------------------------------

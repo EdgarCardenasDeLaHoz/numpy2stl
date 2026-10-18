@@ -277,3 +277,65 @@ def test_plate_layout_fits_the_bed():
         assert shapely.union_all(rects).area == pytest.approx(sum(r.area for r in rects))
     _, over = plate_layout({"big": (np.array([[0, 0, 0], [500, 10, 1.0]]), np.zeros((0, 3)))}, 120, 100)
     assert over == ["big"]
+
+
+# ---------------------------------------------------------------------------
+# Printability: corner radius, bottom chamfer, fit-test coupon
+# ---------------------------------------------------------------------------
+def test_chamfered_prism_bevels_the_bottom():
+    from shapely.geometry import box
+
+    from numpy2stl.applications.puzzle import chamfered_prism
+
+    v, f = chamfered_prism(box(0, 0, 10, 10), 0.0, 6.0, 0.4)
+    m = trimesh.Trimesh(v, f)
+    assert m.is_watertight and m.is_volume
+    # full 10 x 10 above z = 0.4, a 9.2 x 9.2 bottom, a 45 degree bevel between
+    bevel = 0.4 * (100 + 9.2 ** 2 + 10 * 9.2) / 3
+    assert m.volume == pytest.approx(100 * 5.6 + bevel, rel=1e-6)
+    bottom = v[v[:, 2] == 0.0]
+    assert bottom[:, :2].min() == pytest.approx(0.4) and bottom[:, :2].max() == pytest.approx(9.6)
+
+
+def test_corner_radius_rounds_every_convex_corner():
+    from numpy2stl.applications.puzzle import jigsaw_outlines
+
+    sharp = jigsaw_outlines(100, 100, 2, 2, 20, 8, 0.3, knob_shape="rectangular")
+    round_ = jigsaw_outlines(100, 100, 2, 2, 20, 8, 0.3, knob_shape="rectangular",
+                             corner_radius=0.5)
+    for key in sharp:
+        lost = sharp[key].area - round_[key].area
+        # each convex corner loses (1 - pi / 4) r^2; a piece has a handful of them
+        assert 0 < lost < 40 * (1 - np.pi / 4) * 0.25
+        assert round_[key].is_valid
+
+
+@pytest.mark.parametrize("shape", ["classic", "dovetail", "rectangular"])
+def test_chamfered_cutters_and_heightfield_pieces_are_closed(shape):
+    from numpy2stl.applications.puzzle import (
+        heightfield_pieces,
+        jigsaw_outlines,
+        make_jigsaw_cutters,
+    )
+
+    cutters = make_jigsaw_cutters(90, 60, 3, 2, 12, 6, 0.45, z0=-1.0, z1=20.0,
+                                  knob_shape=shape, corner_radius=0.5, chamfer=0.4, floor=0.0)
+    for v, f in cutters.values():
+        assert trimesh.Trimesh(v, f).is_volume
+    outlines = jigsaw_outlines(90, 60, 3, 2, 12, 6, 0.45, knob_shape=shape, corner_radius=0.5)
+    pieces = heightfield_pieces(np.full((61, 91), 5.0), outlines, 0.05, chamfer=0.4)
+    for v, f in pieces.values():
+        assert trimesh.Trimesh(v, f).is_volume
+
+
+def test_fit_test_pieces_label_every_joint():
+    from numpy2stl.applications.puzzle import fit_test_pieces
+
+    pieces = fit_test_pieces([0.2, 0.35], 9.0, 4.5, knob_shape="dovetail", corner_radius=0.5,
+                             chamfer=0.4)
+    assert sorted(pieces) == ["0.20-groove", "0.20-tongue", "0.35-groove", "0.35-tongue"]
+    for v, f in pieces.values():
+        assert trimesh.Trimesh(v, f).is_volume
+    # the tongue fills the groove's socket less the clearance on every side
+    lo = {k: np.asarray(v).min(axis=0) for k, (v, _) in pieces.items()}
+    assert lo["0.35-tongue"][1] == pytest.approx(36.0, abs=0.5)

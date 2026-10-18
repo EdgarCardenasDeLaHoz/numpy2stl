@@ -147,8 +147,42 @@ def _as_geojson_pairs(pairs):
     import shapely
     if not pairs:
         return pairs
-    geojson = shapely.to_geojson(np.array([g for g, _ in pairs], dtype=object))
-    return [(loads(s), v) for s, (_, v) in zip(geojson, pairs, strict=True)]
+    geoms = np.array([g for g, _ in pairs], dtype=object)
+    mappings = _ragged_mappings(geoms)
+    if mappings is None:
+        geojson = shapely.to_geojson(geoms)
+        mappings = [loads(s) for s in geojson]
+    return [(m, v) for m, (_, v) in zip(mappings, pairs, strict=True)]
+
+
+def _ragged_mappings(geoms):
+    """GeoJSON-like mappings of 2-D (Multi)Polygons from one ``to_ragged_array`` call.
+
+    Same coordinates as ``to_geojson`` (both copy the doubles), without writing
+    and parsing text: 1.6 s instead of 4.8 s for 126k river polygons. Returns
+    None for anything else (other types, 3-D, mixed collections).
+    """
+    import shapely
+    types = shapely.get_type_id(geoms)
+    if not np.isin(types, (3, 6)).all() or shapely.has_z(geoms).any():
+        return None
+    try:
+        kind, coords, offsets = shapely.to_ragged_array(geoms)
+    except (ValueError, NotImplementedError):
+        return None
+    cl = coords.tolist()
+    if kind == shapely.GeometryType.POLYGON:
+        ring_off, poly_off = (o.tolist() for o in offsets)
+        return [{"type": "Polygon",
+                 "coordinates": [cl[ring_off[r]:ring_off[r + 1]]
+                                 for r in range(poly_off[i], poly_off[i + 1])]}
+                for i in range(len(poly_off) - 1)]
+    ring_off, poly_off, multi_off = (o.tolist() for o in offsets)
+    return [{"type": "MultiPolygon",
+             "coordinates": [[cl[ring_off[r]:ring_off[r + 1]]
+                              for r in range(poly_off[p], poly_off[p + 1])]
+                             for p in range(multi_off[i], multi_off[i + 1])]}
+            for i in range(len(multi_off) - 1)]
 
 
 def _burn_shapely(pairs, shape, aff, mode):

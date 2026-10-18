@@ -121,3 +121,22 @@ def test_lower_layers_do_not_import_registration_or_applications():
                 if "registration" in mod or "applications" in mod:
                     bad.append(f"{py.relative_to(root)}: {mod}")
     assert not bad, bad
+
+
+@pytest.mark.skipif(not burn.HAS_RASTERIO, reason="rasterio path only")
+@pytest.mark.parametrize("mixed", [False, True])
+def test_burn_ragged_mappings_match_geojson(monkeypatch, mixed):
+    """The ragged-array mappings burn exactly what to_geojson's did: holes stay
+    unburnt, MultiPolygons burn every part (raster/burn.py::_ragged_mappings)."""
+    from shapely.geometry import MultiPolygon
+
+    holed = Polygon(box(1, 1, 9, 9).exterior.coords, [box(3, 3, 6, 6).exterior.coords])
+    polys = [holed, box(2, 10, 7, 14), box(10, 2, 12, 4)]
+    if mixed:
+        polys.append(MultiPolygon([box(10, 9, 12, 11), box(13, 5, 15, 8)]))
+    vals = list(range(1, len(polys) + 1))
+    fast = burn_polygons(polys, (16, 16), bounds=(0, 0, 16, 16), values=vals)
+    monkeypatch.setattr(burn, "_ragged_mappings", lambda geoms: None)
+    slow = burn_polygons(polys, (16, 16), bounds=(0, 0, 16, 16), values=vals)
+    assert np.array_equal(fast, slow)
+    assert fast[11, 4] == 0 and fast[8, 2] == 1      # the hole, then the ring around it
