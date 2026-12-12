@@ -36,7 +36,7 @@ from ..core.extrude import orient_ccw, prism
 
 logger = logging.getLogger(__name__)
 
-KNOB_SHAPES = ("classic", "dovetail", "rectangular")
+KNOB_SHAPES = ("classic", "dovetail", "rectangular", "legacy")
 
 
 def _tongue(shape, k2, d):
@@ -45,9 +45,10 @@ def _tongue(shape, k2, d):
     ``k2`` is half the widest part. ``classic`` is the rounded jigsaw knob (a
     neck half as wide as the oval head), ``dovetail`` widens from 0.75x at the
     edge to the full width at the tip (a neck wide enough to print sturdy, still
-    undercut enough to lock), ``rectangular`` is a plain tab.
+    undercut enough to lock), ``rectangular`` is a plain tab, and so is
+    ``legacy`` (its clearance is applied differently, see :func:`jigsaw_outlines`).
     """
-    if shape == "rectangular":
+    if shape in ("rectangular", "legacy"):
         return box(0.0, -k2, d, k2)
     if shape == "dovetail":
         return Polygon([(0.0, -0.75 * k2), (d, -k2), (d, k2), (0.0, 0.75 * k2)])
@@ -57,6 +58,26 @@ def _tongue(shape, k2, d):
         head = affinity.translate(head, 0.55 * d, 0.0)
         return shapely.union(box(0.0, -0.5 * k2, 0.55 * d, 0.5 * k2), head)
     raise ValueError(f"unknown knob_shape {shape!r}; use one of {KNOB_SHAPES}")
+
+
+LEGACY_MIN_SLOT = 10.0  # mm; a narrower margin-rule slot falls back to margin = edge / 4
+
+
+def _legacy_half_width(edge, margin, depth, clearance):
+    """Half the ``legacy`` slot on an ``edge`` long cut: ``edge / 2 - margin``.
+
+    The pre-2026-09-27 code kept a fixed corner margin ``m`` on every edge, so
+    the notch width followed the edge length. A margin that leaves less than
+    ``LEGACY_MIN_SLOT`` falls back to a quarter of the edge.
+    """
+    if edge - 2 * margin < LEGACY_MIN_SLOT:
+        margin = edge / 4.0
+    half = edge / 2.0 - margin
+    if margin <= depth + 2 * clearance or half <= clearance or depth <= 0:
+        raise ValueError(
+            f"legacy notch does not fit a {edge:.3g} mm edge: corner margin {margin:.3g} "
+            f"must exceed knob_depth {depth} + 2 x {clearance} clearance")
+    return half
 
 
 def _edge_frame(poly, axis, at, centre, sign):
@@ -108,6 +129,7 @@ def make_jigsaw_cutters(
     corner_radius=0.0,
     chamfer=0.0,
     floor=None,
+    knob_margin=None,
 ):
     """Prism cutters that tile a ``width_x`` x ``width_y`` rectangle as a jigsaw.
 
@@ -127,13 +149,15 @@ def make_jigsaw_cutters(
     border : float
         How far outer edges extend past the rectangle, so the model's own
         side faces are fully inside the cutters.
-    knob_shape : {"rectangular", "classic", "dovetail"}
+    knob_shape : {"rectangular", "classic", "dovetail", "legacy"}
         Tongue outline (see :func:`jigsaw_outlines`).
     col_edges, row_edges : sequence of float, optional
         Explicit cut positions ``[0, ..., width]`` (``cols + 1`` / ``rows + 1``
         values) for a non-uniform grid; default: equal pieces.
     corner_radius : float
         Rounds the outlines' convex corners (see :func:`jigsaw_outlines`).
+    knob_margin : float, optional
+        ``legacy`` only: size each notch per edge (see :func:`jigsaw_outlines`).
     chamfer, floor : float
         Bevel the cut pieces' bottom edge ``chamfer`` inward at 45 degrees, from
         the model's bottom ``floor`` (default ``z0``) up: below ``floor + chamfer``
@@ -147,7 +171,7 @@ def make_jigsaw_cutters(
     outlines = jigsaw_outlines(
         width_x, width_y, cols, rows, knob_width, knob_depth, clearance, border,
         knob_shape=knob_shape, col_edges=col_edges, row_edges=row_edges,
-        corner_radius=corner_radius,
+        corner_radius=corner_radius, knob_margin=knob_margin,
     )
     return {key: _extrude(poly, z0, z1, chamfer, floor) for key, poly in outlines.items()}
 
@@ -155,6 +179,7 @@ def make_jigsaw_cutters(
 def jigsaw_outlines(
     width_x, width_y, cols, rows, knob_width, knob_depth, clearance=0.3, border=1.0,
     knob_shape="rectangular", col_edges=None, row_edges=None, corner_radius=0.0,
+    knob_margin=None,
 ):
     """Piece outlines (shapely Polygons, CCW) of the jigsaw grid, keyed ``r{row}c{col}``.
 
@@ -168,6 +193,16 @@ def jigsaw_outlines(
     morphological opening): tongue tips and groove mouths then clear the
     rounded inside corners a printer leaves. Inside corners stay sharp, so the
     gap only grows.
+
+    ``legacy`` reproduces the square-notch joint of the pre-2026-09-27
+    ``make_puzzle_pts`` (prints made in April 2026 fit it): a rectangular tab
+    ``knob_width`` wide and ``knob_depth`` deep, narrowed by ``clearance`` on
+    each side only; the slot is the un-narrowed rectangle at the same depth, and
+    there is no strip along the edge, so neighbours touch along the straight
+    parts of the shared edge. With ``knob_margin`` (the old ``m``) each notch
+    is sized per edge instead, as the old code did: slot ``edge length - 2 *
+    knob_margin`` (``knob_width`` is ignored), falling back to a margin of a
+    quarter of the edge when that slot would be under 10 mm.
     """
     cols, rows = int(cols), int(rows)
     if cols < 1 or rows < 1:
@@ -186,15 +221,27 @@ def jigsaw_outlines(
         ys = validate_edges(row_edges, width_y, rows, "row_edges")
     w, h = float(np.diff(xs).min()), float(np.diff(ys).min())
     k2, d, c = knob_width / 2.0, float(knob_depth), float(clearance)
-    if (cols > 1 or rows > 1) and (min(k2, d) <= 0 or d + k2 + 2 * c >= min(w, h) / 2):
+    legacy = knob_shape == "legacy"
+    per_edge = legacy and knob_margin is not None
+    if per_edge:
+        k2 = c + 1.0  # placeholder: every edge gets its own (_legacy_half_width)
+    if (cols > 1 or rows > 1) and not per_edge and (
+            min(k2, d) <= 0 or d + k2 + 2 * c >= min(w, h) / 2):
         raise ValueError(
             f"knob {knob_width}x{knob_depth} (+{clearance} clearance) does not fit "
             f"pieces of {w:.3g}x{h:.3g}: need knob_depth + knob_width/2 + 2*clearance "
             f"< {min(w, h) / 2:.3g}"
         )
+    if legacy and not per_edge and (cols > 1 or rows > 1) and c >= k2:
+        raise ValueError(f"legacy knob {knob_width} mm is not wider than 2 x {clearance} "
+                         "clearance")
     tongue = _tongue(knob_shape, k2, d) if min(k2, d) > 0 else None
     groove = None
-    if tongue is not None:
+    if tongue is not None and legacy:
+        # Old make_puzzle_pts: tab margin m + tol, slot margin m, both base_n deep.
+        groove = tongue
+        tongue = _tongue(knob_shape, k2 - c, d)
+    elif tongue is not None:
         grown = tongue.buffer(c, join_style="round" if knob_shape == "classic" else "mitre",
                               quad_segs=4) if c > 0 else tongue
         # Only the far side of the edge; the near side is the strip below.
@@ -212,9 +259,13 @@ def jigsaw_outlines(
 
     def join(tongue_key, groove_key, axis, at, centre, sign, lo, hi):
         """Tongue from ``tongue_key`` across the edge ``at`` into ``groove_key``."""
+        nonlocal tongue, groove
+        if per_edge:
+            half = _legacy_half_width(hi - lo, float(knob_margin), d, c)
+            groove, tongue = _tongue("legacy", half, d), _tongue("legacy", half - c, d)
         pieces[tongue_key] = pieces[tongue_key].union(_edge_frame(tongue, axis, at, centre, sign))
         cut = _edge_frame(groove, axis, at, centre, sign)
-        if c > 0:
+        if c > 0 and not legacy:
             strip = box(0.0, lo - border - centre, c, hi + border - centre)
             cut = cut.union(_edge_frame(strip, axis, at, centre, sign))
         pieces[groove_key] = pieces[groove_key].difference(cut)

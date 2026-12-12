@@ -182,9 +182,80 @@ def test_knob_shapes_make_watertight_cutters_that_tile(shape):
 def test_knob_shapes_differ():
     areas = {s: jigsaw_outlines(WX, WY, 2, 1, KNOB_W, KNOB_D, 0.0, knob_shape=s)["r0c0"].area
              for s in KNOB_SHAPES}
+    # legacy is the rectangular tab; only its clearance differs (none here)
     assert len({round(a, 6) for a in areas.values()}) == 3
+    assert areas["legacy"] == pytest.approx(areas["rectangular"])
     with pytest.raises(ValueError, match="knob_shape"):
         jigsaw_outlines(WX, WY, 2, 1, KNOB_W, KNOB_D, knob_shape="star")
+
+
+def test_legacy_reproduces_the_april_2026_square_notch():
+    """2 x 2 grid as make_puzzle_model(400, b=200, m=50, base_n=10) cut it with tol=0.4.
+
+    Tab b - 2 (m + tol) = 99.2 wide, slot b - 2 m = 100.0, both 10 deep; no
+    clearance strip, so neighbours share the straight parts of the edge.
+    """
+    import shapely
+    from shapely.geometry import LineString
+
+    out = jigsaw_outlines(400.0, 400.0, 2, 2, 100.0, 10.0, 0.4, border=0.0,
+                          knob_shape="legacy")
+    def cell(*b):
+        return shapely.geometry.box(*b)
+
+    def solid(g):  # drop the zero-area slivers a difference leaves on shared edges
+        return shapely.union_all([p for p in shapely.get_parts(g) if p.area > 1e-9])
+
+    # r0c0: tongue +x into r0c1 (even row), tongue +y into r1c0 (even column)
+    tab_x = out["r0c0"].intersection(cell(200, 0, 400, 200))
+    slot_x = cell(200, 0, 240, 200).difference(out["r0c1"])  # not r1c1's -y tab
+    for geom, (w, d) in ((tab_x, (99.2, 10.0)), (slot_x, (100.0, 10.0))):
+        geom = solid(geom)
+        x0, y0, x1, y1 = geom.bounds
+        assert (x0, x1) == pytest.approx((200.0, 210.0))
+        assert y1 - y0 == pytest.approx(w) and (y0 + y1) / 2 == pytest.approx(100.0)
+        assert geom.area == pytest.approx(w * d)
+    tab_y = out["r0c0"].intersection(cell(0, 200, 200, 400))
+    slot_y = cell(0, 200, 200, 240).difference(out["r1c0"])
+    for geom, w in ((tab_y, 99.2), (slot_y, 100.0)):
+        geom = solid(geom)
+        x0, y0, x1, y1 = geom.bounds
+        assert (y0, y1) == pytest.approx((200.0, 210.0)) and x1 - x0 == pytest.approx(w)
+    # No overlaps; the only gaps are 0.4 x 10 slivers beside each of the 4 tabs.
+    union = shapely.union_all(list(out.values()))
+    assert sum(p.area for p in out.values()) == pytest.approx(union.area)
+    assert 400.0 * 400.0 - union.area == pytest.approx(4 * 2 * 0.4 * 10.0)
+    # Straight parts of the shared edge x = 200 (row 0) touch: 2 x 50 mm.
+    shared = out["r0c0"].boundary.intersection(out["r0c1"].boundary)
+    edge = shared.intersection(LineString([(200, 0), (200, 200)]))
+    assert edge.length == pytest.approx(2 * 50.0)
+
+
+def test_legacy_margin_sizes_each_notch_by_its_edge():
+    """Old fixed corner margin m = 50: 200 mm edges get a 100 slot, 180 mm edges 80."""
+    import shapely
+    from shapely.geometry import box
+
+    out = jigsaw_outlines(400.0, 360.0, 2, 2, 0.0, 10.0, 0.4, border=0.0,
+                          knob_shape="legacy", knob_margin=50.0)
+
+    def span(g, axis):
+        g = shapely.union_all([p for p in shapely.get_parts(g) if p.area > 1e-9])
+        b = g.bounds
+        return b[2 + axis] - b[axis], b[3 - axis] - b[1 - axis]  # (width, depth)
+
+    # horizontal edge y = 180 (200 mm long): r0c0 tab +y, r1c0 slot
+    assert span(out["r0c0"].intersection(box(0, 180, 200, 360)), 0) ==         pytest.approx((99.2, 10.0))
+    assert span(box(0, 180, 200, 220).difference(out["r1c0"]), 0) == pytest.approx((100.0, 10.0))
+    # vertical edge x = 200 (180 mm long): r0c0 tab +x, r0c1 slot
+    assert span(out["r0c0"].intersection(box(200, 0, 400, 180)), 1) ==         pytest.approx((79.2, 10.0))
+    assert span(box(200, 0, 240, 180).difference(out["r0c1"]), 1) == pytest.approx((80.0, 10.0))
+    # a margin that leaves under 10 mm falls back to edge / 4 (slot = edge / 2)
+    small = jigsaw_outlines(160.0, 80.0, 2, 1, 0.0, 10.0, 0.4, border=0.0,
+                            knob_shape="legacy", knob_margin=50.0)
+    assert span(box(80, 0, 120, 80).difference(small["r0c1"]), 1) == pytest.approx((40.0, 10.0))
+    with pytest.raises(ValueError, match="legacy notch"):
+        jigsaw_outlines(80.0, 40.0, 2, 1, 0.0, 10.0, 0.4, knob_shape="legacy", knob_margin=50.0)
 
 
 def test_explicit_edges_set_the_cells():
