@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from shapely.geometry import Point
 
 trimesh = pytest.importorskip("trimesh")
 mfd = pytest.importorskip("manifold3d")
@@ -410,3 +411,44 @@ def test_fit_test_pieces_label_every_joint():
     # the tongue fills the groove's socket less the clearance on every side
     lo = {k: np.asarray(v).min(axis=0) for k, (v, _) in pieces.items()}
     assert lo["0.35-tongue"][1] == pytest.approx(36.0, abs=0.5)
+
+
+def _tab_count_area(n, shape="rectangular"):
+    out = jigsaw_outlines(100.0, 50.0, 2, 1, 10.0, 4.0, 0.0, border=0.0, knob_shape=shape,
+                          tabs_per_edge=n)
+    return sum(p.area for p in out.values()), out
+
+
+def test_tabs_per_edge_adds_one_tongue_per_tab():
+    one = _tab_count_area(1)[1]
+    assert _tab_count_area(1)[0] == pytest.approx(5000.0)       # clearance 0: area conserved
+    two = _tab_count_area(2)[1]
+    # one vertical edge: left piece gains two 10 x 4 tongues, right loses the same
+    assert two["r0c0"].area == pytest.approx(2500.0 + 2 * 40.0)
+    assert one["r0c0"].area == pytest.approx(2500.0 + 40.0)
+    assert len(two["r0c0"].exterior.coords) - len(one["r0c0"].exterior.coords) == 4
+    # centred at 1/4 and 3/4 of the 50 mm edge, same direction
+    assert two["r0c0"].intersects(Point(52.0, 12.5)) and two["r0c0"].intersects(Point(52.0, 37.5))
+    assert not two["r0c0"].intersects(Point(52.0, 25.0))
+
+
+def test_tabs_per_edge_default_is_unchanged_and_legacy_forced_to_one():
+    default = jigsaw_outlines(100.0, 50.0, 2, 1, 10.0, 4.0, 0.3)
+    explicit = jigsaw_outlines(100.0, 50.0, 2, 1, 10.0, 4.0, 0.3, tabs_per_edge=1)
+    assert all(default[k].equals_exact(explicit[k], 0) for k in default)
+    a = jigsaw_outlines(100.0, 50.0, 2, 1, 10.0, 4.0, 0.3, knob_shape="legacy")
+    b = jigsaw_outlines(100.0, 50.0, 2, 1, 10.0, 4.0, 0.3, knob_shape="legacy", tabs_per_edge=3)
+    assert all(a[k].equals_exact(b[k], 0) for k in a)
+
+
+def test_tabs_per_edge_fit_uses_the_segment():
+    jigsaw_outlines(100.0, 50.0, 2, 1, 10.0, 4.0, 0.3, tabs_per_edge=1)
+    with pytest.raises(ValueError, match="does not fit"):
+        jigsaw_outlines(100.0, 50.0, 2, 1, 10.0, 4.0, 0.3, tabs_per_edge=3)   # 16.7 mm segment
+    with pytest.raises(ValueError, match="tabs_per_edge"):
+        jigsaw_outlines(100.0, 50.0, 2, 1, 10.0, 4.0, 0.3, tabs_per_edge=0)
+
+
+def test_tabs_per_edge_cutters_conserve_volume():
+    cut = make_jigsaw_cutters(100.0, 50.0, 2, 1, 10.0, 4.0, 0.0, tabs_per_edge=2)
+    assert sorted(cut) == ["r0c0", "r0c1"]

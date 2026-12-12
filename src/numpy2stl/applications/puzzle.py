@@ -130,6 +130,7 @@ def make_jigsaw_cutters(
     chamfer=0.0,
     floor=None,
     knob_margin=None,
+    tabs_per_edge=1,
 ):
     """Prism cutters that tile a ``width_x`` x ``width_y`` rectangle as a jigsaw.
 
@@ -158,6 +159,8 @@ def make_jigsaw_cutters(
         Rounds the outlines' convex corners (see :func:`jigsaw_outlines`).
     knob_margin : float, optional
         ``legacy`` only: size each notch per edge (see :func:`jigsaw_outlines`).
+    tabs_per_edge : int
+        Tongues per interior edge (see :func:`jigsaw_outlines`); ``legacy`` uses 1.
     chamfer, floor : float
         Bevel the cut pieces' bottom edge ``chamfer`` inward at 45 degrees, from
         the model's bottom ``floor`` (default ``z0``) up: below ``floor + chamfer``
@@ -172,6 +175,7 @@ def make_jigsaw_cutters(
         width_x, width_y, cols, rows, knob_width, knob_depth, clearance, border,
         knob_shape=knob_shape, col_edges=col_edges, row_edges=row_edges,
         corner_radius=corner_radius, knob_margin=knob_margin,
+        tabs_per_edge=tabs_per_edge,
     )
     return {key: _extrude(poly, z0, z1, chamfer, floor) for key, poly in outlines.items()}
 
@@ -179,7 +183,7 @@ def make_jigsaw_cutters(
 def jigsaw_outlines(
     width_x, width_y, cols, rows, knob_width, knob_depth, clearance=0.3, border=1.0,
     knob_shape="rectangular", col_edges=None, row_edges=None, corner_radius=0.0,
-    knob_margin=None,
+    knob_margin=None, tabs_per_edge=1,
 ):
     """Piece outlines (shapely Polygons, CCW) of the jigsaw grid, keyed ``r{row}c{col}``.
 
@@ -188,6 +192,11 @@ def jigsaw_outlines(
     -y in odd columns. The groove is the tongue grown by ``clearance`` (mitred
     for the straight-sided shapes, rounded for ``classic``) plus a ``clearance``
     strip along the whole shared edge, both taken from the groove piece.
+
+    ``tabs_per_edge`` n > 1 puts n tongues on every interior edge, all pointing
+    the same way as the single one, centred at ``lo + (k + 0.5) * (hi - lo) / n``
+    along the edge (k = 0..n-1); the clearance strip is added once per edge and
+    the knob must fit a segment (``edge / n``). ``legacy`` always uses 1.
 
     ``corner_radius`` > 0 rounds every convex corner of every piece (a
     morphological opening): tongue tips and groove mouths then clear the
@@ -220,17 +229,20 @@ def jigsaw_outlines(
     else:
         ys = validate_edges(row_edges, width_y, rows, "row_edges")
     w, h = float(np.diff(xs).min()), float(np.diff(ys).min())
+    n_tabs = 1 if knob_shape == "legacy" else int(tabs_per_edge)
+    if n_tabs < 1:
+        raise ValueError("tabs_per_edge must be >= 1")
     k2, d, c = knob_width / 2.0, float(knob_depth), float(clearance)
     legacy = knob_shape == "legacy"
     per_edge = legacy and knob_margin is not None
     if per_edge:
         k2 = c + 1.0  # placeholder: every edge gets its own (_legacy_half_width)
     if (cols > 1 or rows > 1) and not per_edge and (
-            min(k2, d) <= 0 or d + k2 + 2 * c >= min(w, h) / 2):
+            min(k2, d) <= 0 or d + k2 + 2 * c >= min(w, h) / n_tabs / 2):
         raise ValueError(
             f"knob {knob_width}x{knob_depth} (+{clearance} clearance) does not fit "
             f"pieces of {w:.3g}x{h:.3g}: need knob_depth + knob_width/2 + 2*clearance "
-            f"< {min(w, h) / 2:.3g}"
+            f"< {min(w, h) / n_tabs / 2:.3g}"
         )
     if legacy and not per_edge and (cols > 1 or rows > 1) and c >= k2:
         raise ValueError(f"legacy knob {knob_width} mm is not wider than 2 x {clearance} "
@@ -263,8 +275,16 @@ def jigsaw_outlines(
         if per_edge:
             half = _legacy_half_width(hi - lo, float(knob_margin), d, c)
             groove, tongue = _tongue("legacy", half, d), _tongue("legacy", half - c, d)
-        pieces[tongue_key] = pieces[tongue_key].union(_edge_frame(tongue, axis, at, centre, sign))
-        cut = _edge_frame(groove, axis, at, centre, sign)
+        if n_tabs == 1:
+            centres = [centre]
+        else:
+            centres = [lo + (k + 0.5) * (hi - lo) / n_tabs for k in range(n_tabs)]
+        for cc in centres:
+            pieces[tongue_key] = pieces[tongue_key].union(
+                _edge_frame(tongue, axis, at, cc, sign))
+        cut = _edge_frame(groove, axis, at, centres[0], sign)
+        for cc in centres[1:]:
+            cut = cut.union(_edge_frame(groove, axis, at, cc, sign))
         if c > 0 and not legacy:
             strip = box(0.0, lo - border - centre, c, hi + border - centre)
             cut = cut.union(_edge_frame(strip, axis, at, centre, sign))
