@@ -180,6 +180,24 @@ def make_jigsaw_cutters(
     return {key: _extrude(poly, z0, z1, chamfer, floor) for key, poly in outlines.items()}
 
 
+def tab_centres(lo, hi, n, knob_width, knob_depth, clearance):
+    """Centres of ``n`` tongues on the edge ``lo..hi``, spaced evenly.
+
+    A groove is ``knob_width + 2 * clearance`` wide, and the grooves of the two
+    perpendicular edges reach ``knob_depth + 2 * clearance`` in from each end
+    (the grown tongue plus the clearance strip). The rest of the edge is split
+    into ``n + 1`` equal solid strips: two corner necks and ``n - 1`` gaps
+    between grooves. One tongue lands on the middle, as before.
+    """
+    n = int(n)
+    slot = knob_width + 2 * clearance
+    reach = knob_depth + 2 * clearance
+    gap = max((hi - lo - 2 * reach - n * slot) / (n + 1), 0.0)
+    first = lo + reach + gap + slot / 2 if gap > 0 else lo + (hi - lo) / (2 * n)
+    step = slot + gap if gap > 0 else (hi - lo) / n
+    return [first + k * step for k in range(n)]
+
+
 def jigsaw_outlines(
     width_x, width_y, cols, rows, knob_width, knob_depth, clearance=0.3, border=1.0,
     knob_shape="rectangular", col_edges=None, row_edges=None, corner_radius=0.0,
@@ -194,9 +212,11 @@ def jigsaw_outlines(
     strip along the whole shared edge, both taken from the groove piece.
 
     ``tabs_per_edge`` n > 1 puts n tongues on every interior edge, all pointing
-    the same way as the single one, centred at ``lo + (k + 0.5) * (hi - lo) / n``
-    along the edge (k = 0..n-1); the clearance strip is added once per edge and
-    the knob must fit a segment (``edge / n``). ``legacy`` always uses 1.
+    the same way as the single one, spaced evenly (``tab_centres``): the solid
+    strips between neighbouring grooves equal the corner necks left beside the
+    grooves of the perpendicular edges, so no neck is thinner than the rest.
+    The clearance strip is added once per edge and the knob must fit a segment
+    (``edge / n``). ``legacy`` always uses 1.
 
     ``corner_radius`` > 0 rounds every convex corner of every piece (a
     morphological opening): tongue tips and groove mouths then clear the
@@ -278,7 +298,7 @@ def jigsaw_outlines(
         if n_tabs == 1:
             centres = [centre]
         else:
-            centres = [lo + (k + 0.5) * (hi - lo) / n_tabs for k in range(n_tabs)]
+            centres = tab_centres(lo, hi, n_tabs, 2 * k2, d, c)
         for cc in centres:
             pieces[tongue_key] = pieces[tongue_key].union(
                 _edge_frame(tongue, axis, at, cc, sign))

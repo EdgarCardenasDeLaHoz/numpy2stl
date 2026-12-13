@@ -427,7 +427,7 @@ def test_tabs_per_edge_adds_one_tongue_per_tab():
     assert two["r0c0"].area == pytest.approx(2500.0 + 2 * 40.0)
     assert one["r0c0"].area == pytest.approx(2500.0 + 40.0)
     assert len(two["r0c0"].exterior.coords) - len(one["r0c0"].exterior.coords) == 4
-    # centred at 1/4 and 3/4 of the 50 mm edge, same direction
+    # spaced evenly on the 50 mm edge (centres 16.3 and 33.7), same direction
     assert two["r0c0"].intersects(Point(52.0, 12.5)) and two["r0c0"].intersects(Point(52.0, 37.5))
     assert not two["r0c0"].intersects(Point(52.0, 25.0))
 
@@ -452,3 +452,17 @@ def test_tabs_per_edge_fit_uses_the_segment():
 def test_tabs_per_edge_cutters_conserve_volume():
     cut = make_jigsaw_cutters(100.0, 50.0, 2, 1, 10.0, 4.0, 0.0, tabs_per_edge=2)
     assert sorted(cut) == ["r0c0", "r0c1"]
+
+
+def test_tab_centres_leave_equal_necks():
+    from numpy2stl.applications.puzzle import tab_centres
+    # Granada: 177 mm edge, two 48 x 15 tabs, 0.3 clearance
+    lo, hi, w, d, c = 0.0, 177.0, 48.0, 15.0, 0.3
+    cs = tab_centres(lo, hi, 2, w, d, c)
+    slot, reach = w + 2 * c, d + 2 * c
+    corner = cs[0] - slot / 2 - reach
+    between = (cs[1] - slot / 2) - (cs[0] + slot / 2)
+    end = hi - reach - (cs[1] + slot / 2)
+    assert corner == pytest.approx(between) == pytest.approx(end)
+    assert corner > 15.0                                 # was ~4 mm at 1/4 and 3/4
+    assert tab_centres(lo, hi, 1, w, d, c) == [pytest.approx(88.5)]   # one tab stays centred
