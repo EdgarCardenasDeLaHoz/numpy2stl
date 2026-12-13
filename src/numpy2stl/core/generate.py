@@ -37,7 +37,8 @@ def array_to_mesh(
         2-D elevation array.
     mask_val : float, optional
         Elements ≤ this value are excluded from the mesh surface.
-        Defaults to ``A.min() - 1`` (include everything).
+        Defaults to ``nanmin(A) - 1`` (include everything except NaN cells,
+        which are always masked).
     solid : bool, optional
         If True (default) add side walls and a flat bottom cap, producing
         a watertight solid suitable for 3-D printing.
@@ -84,8 +85,11 @@ def array_to_mesh(
     if A.size == 0:
         return np.zeros((0, 3)), np.zeros((0, 3), dtype=int)
 
+    if np.isnan(A).all():
+        raise ValueError("Input A contains only NaN values; nothing to mesh")
     if mask_val is None:
-        mask_val = A.min() - 1.0
+        # nan-aware: NaN cells compare False in ``A > mask_val`` so they are masked
+        mask_val = np.nanmin(A) - 1.0
     min_val = mask_val
     # floor_val sets the z of the bottom cap and walls independently of mask_val
     if floor_val is None:

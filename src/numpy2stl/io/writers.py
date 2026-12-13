@@ -1,15 +1,37 @@
+import contextlib
+import os
 import struct
+import tempfile
 import zipfile
 from collections.abc import Iterator
 
 __all__ = ["writeSTL", "write3MF", "writeOBJ"]
 
 
+@contextlib.contextmanager
+def atomic_path(file_name):
+    """Yield a temp path beside ``file_name``; on success replace the target with it.
+
+    An error mid-write removes the temp file and leaves any existing target untouched.
+    """
+    target = os.fspath(file_name)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(target)),
+                               prefix=os.path.basename(target) + ".", suffix=".tmp")
+    os.close(fd)
+    try:
+        yield tmp
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
 def _build_binary_stl(facets):
     """returns a string of binary binary data for the stl file"""
 
-    BINARY_HEADER = "80sI"
-    BINARY_FACET = "12fH"
+    BINARY_HEADER = "<80sI"
+    BINARY_FACET = "<12fH"
 
     lines = [
         struct.pack(BINARY_HEADER, b"Binary STL Writer", len(facets)),
@@ -44,17 +66,13 @@ def _build_ascii_stl(facets):
 def writeSTL(facets, file_name, ascii=False):
     """writes an ASCII or binary STL file"""
 
-    f = open(file_name, "wb")
     if ascii:
-        lines = _build_ascii_stl(facets)
-        lines_ = "\n".join(lines).encode("UTF-8")
-        f.write(lines_)
+        data = "\n".join(_build_ascii_stl(facets)).encode("UTF-8")
     else:
-        data = _build_binary_stl(facets)
-        data = b"".join(data)
-        f.write(data)
+        data = b"".join(_build_binary_stl(facets))
 
-    f.close()
+    with atomic_path(file_name) as tmp, open(tmp, "wb") as f:
+        f.write(data)
 
 
 _3MF_NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
@@ -101,8 +119,8 @@ def write3MF(file_name, models, compresslevel: int = 1):
     """
     from xml.sax.saxutils import quoteattr
 
-    with zipfile.ZipFile(file_name, "w", compression=zipfile.ZIP_DEFLATED,
-                         compresslevel=compresslevel) as zf:
+    with atomic_path(file_name) as tmp, zipfile.ZipFile(
+            tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel) as zf:
         # 1. The Model
         with zf.open("3D/3dmodel.model", "w", force_zip64=True) as out:
             out.write(("<?xml version='1.0' encoding='utf-8'?>\n"
@@ -136,11 +154,12 @@ def writeOBJ(file_name, models):
     ``file_name`` is a path or a binary file object (e.g. ``ZipFile.open(..., "w")``).
     Vertices to 0.1 um, as in :func:`write3MF`; indices are 1-based and cumulative.
     """
-    import contextlib
-
     with contextlib.ExitStack() as stack:
-        out = (file_name if hasattr(file_name, "write")
-               else stack.enter_context(open(file_name, "wb")))
+        if hasattr(file_name, "write"):
+            out = file_name
+        else:
+            tmp = stack.enter_context(atomic_path(file_name))
+            out = stack.enter_context(open(tmp, "wb"))
         out.write(b"# Exported Puzzle Project\n")
         v_offset = 1
         for key, (vertices, faces) in models.items():

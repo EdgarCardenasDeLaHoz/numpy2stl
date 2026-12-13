@@ -255,25 +255,69 @@ def rotation_matrix_from_vertices(vec1, vec2):
 #################################################################################
 
 
+def _ring_nesting(vertices_2D, perimeters):
+    """Parent ring (or -1) and nesting depth of each ring, by containment.
+
+    A ring at even depth is an outer boundary, at odd depth a hole of its parent.
+    """
+    from shapely.geometry import Point, Polygon
+
+    polys = [Polygon(np.asarray(vertices_2D)[np.asarray(p)][:, :2]) for p in perimeters]
+    # a point on each ring's own boundary (first edge midpoint): rings do not cross,
+    # so it is strictly inside or outside every other ring
+    pts = []
+    for pl in polys:
+        c = np.asarray(pl.exterior.coords)
+        pts.append(Point((c[0] + c[1]) / 2))
+    n = len(polys)
+    inside = [[j for j in range(n) if j != i and polys[j].contains(pts[i])] for i in range(n)]
+    depth = [len(c) for c in inside]
+    parent = [max(c, key=lambda j: depth[j]) if c else -1 for c in inside]
+    return parent, depth
+
+
+def _triangulate_local(vertices_2D, edges, holes=None):
+    """``triangulate_edges`` on only the vertices these edges use.
+
+    Triangle meshes every input point, so a vertex of another ring lying inside
+    this region (an island within a hole) would otherwise become a stray node.
+    """
+    used, local = np.unique(edges, return_inverse=True)
+    return triangulate_edges(vertices_2D[used], local.reshape(edges.shape), holes=holes)
+
+
 def triangulate_polygon(vertices_2D, perimeters):
+    """Triangulate rings; even-nesting rings are outlines, odd ones are holes.
 
+    Separate islands each get their own fill, and holes only cut the outline
+    that encloses them. Face indices refer to the rows of the concatenated
+    ``perimeters_to_edges`` output (i.e. positions in ``np.concatenate(perimeters)``).
+    """
     grouped_edges = perimeters_to_edges(perimeters)
-
-    holes = []
-    if len(grouped_edges) > 1:
-        for i in range(1, len(grouped_edges)):
-
-            verts, faces = triangulate_edges(vertices_2D, grouped_edges[i])
-            tris = verts[faces]
-            cents = tris.mean(axis=1)
-            holes.append(cents[0])
-    else:
-        holes = None
-
     all_edges = np.concatenate(grouped_edges)
-    vertices, faces = triangulate_edges(vertices_2D, all_edges, holes=holes)
+    if len(grouped_edges) == 1:
+        return triangulate_edges(vertices_2D, all_edges)
 
-    return vertices, faces
+    starts = np.cumsum([0] + [len(e) for e in grouped_edges])
+    rows = [np.arange(starts[i], starts[i + 1]) for i in range(len(grouped_edges))]
+    parent, depth = _ring_nesting(vertices_2D, perimeters)
+
+    faces_out = []
+    for o in (i for i, d in enumerate(depth) if d % 2 == 0):
+        hole_ids = [h for h, d in enumerate(depth) if d % 2 == 1 and parent[h] == o]
+        holes = []
+        for h in hole_ids:
+            verts, faces = _triangulate_local(vertices_2D, grouped_edges[h])
+            holes.append(verts[faces].mean(axis=1)[0])
+        group_rows = np.concatenate([rows[o]] + [rows[h] for h in hole_ids])
+        group_edges = all_edges[group_rows]
+        _, faces = _triangulate_local(
+            vertices_2D, group_edges, holes=np.array(holes) if holes else None
+        )
+        faces_out.append(group_rows[faces])
+
+    faces = np.concatenate(faces_out) if faces_out else np.zeros((0, 3), dtype=int)
+    return vertices_2D[all_edges[:, 0]], faces
 
 
 def triangulate_edges(vertices_2D, edges, holes=None):

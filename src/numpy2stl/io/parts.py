@@ -22,6 +22,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .writers import atomic_path
+
 __all__ = ["MESH_SUFFIXES", "load_parts", "part_role", "read_parts_file", "write_parts_file"]
 
 MESH_SUFFIXES = (".stl", ".obj", ".3mf", ".ply", ".glb", ".gltf")
@@ -53,7 +55,7 @@ def write_parts_file(parts: dict, path) -> None:
     header = json.dumps({"parts": [{"name": k, "vertices": len(parts[k].vertices),
                                     "faces": len(parts[k].faces)} for k in names]}).encode()
     header += b" " * (-len(header) % 4)
-    with open(path, "wb") as f:
+    with atomic_path(path) as tmp, open(tmp, "wb") as f:
         f.write(np.uint32(len(header)).tobytes())
         f.write(header)
         for k in names:
