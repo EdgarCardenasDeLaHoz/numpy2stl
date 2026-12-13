@@ -192,9 +192,13 @@ def compare(
         rmse = float(np.sqrt(np.mean(diff_vals ** 2)))
         mae = float(np.mean(np.abs(diff_vals)))
         bias = float(np.mean(diff_vals))
-        corr = float(np.corrcoef(stl_m[overlap], osm[overlap])[0, 1])
-        from scipy.stats import spearmanr
-        rank_corr = float(spearmanr(stl_m[overlap], osm[overlap])[0])
+        a, b = stl_m[overlap], osm[overlap]
+        if a.size > 1 and np.ptp(a) > 0 and np.ptp(b) > 0:
+            from scipy.stats import spearmanr
+            corr = float(np.corrcoef(a, b)[0, 1])
+            rank_corr = float(spearmanr(a, b)[0])
+        else:      # a constant side has no defined correlation (was a RuntimeWarning)
+            corr = rank_corr = float("nan")
         mape = float("nan")
         height_ratio_mean = float("nan")
         height_ratio_std = float("nan")

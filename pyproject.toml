@@ -59,6 +59,8 @@ markers = [
     "requires_scipy: needs scipy installed",
     "requires_opencv: needs opencv-python installed",
 ]
+# matplotlib calls pyparsing names that pyparsing 3.3 deprecates; not ours to fix.
+filterwarnings = ["ignore::DeprecationWarning:matplotlib.*"]
 
 # Same rules as map2stl/ruff.toml, so both repos enforce one standard.
 [tool.ruff]
